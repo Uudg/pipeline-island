@@ -6,6 +6,8 @@ DerivedData/
 build/
 *.xcworkspace/xcuserdata/
 .swiftpm/
+.local/
+.jevflow/
 # never commit credentials
 *.token
 secrets.*

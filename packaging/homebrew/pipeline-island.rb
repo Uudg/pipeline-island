@@ -18,12 +18,12 @@ cask "pipeline-island" do
   version "1.0.0"
   sha256 "REPLACE_WITH_SHA256_FROM_RELEASE"
 
-  url "https://github.com/Uudg/pipeline-island/archive/refs/tags/v#{version}.tar.gz"
+  url "https://github.com/Uudg/pipeline-island/releases/download/v#{version}/pipeline-island-#{version}.tar.gz"
   name "Pipeline Island"
   desc "Live GitLab CI pipeline status in the macOS notch"
   homepage "https://github.com/Uudg/pipeline-island"
 
-  depends_on macos: ">= :sonoma"
+  depends_on macos: :sonoma
 
   # Build from source. Xcode's Swift toolchain is required; the Command Line
   # Tools alone are enough.

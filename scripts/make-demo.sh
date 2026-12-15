@@ -10,6 +10,7 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
+: "${PIPELINE_ISLAND_BINARY:?run make demo-media}"
 
 FRAMES=$(mktemp -d)
 OUT="docs/media"
@@ -18,10 +19,9 @@ FPS=25
 trap 'rm -rf "$FRAMES"' EXIT
 
 echo "recording..."
-swift build >/dev/null
-pkill -f PipelineIsland 2>/dev/null || true
+pkill -x PipelineIsland 2>/dev/null || true
 sleep 1
-./.build/debug/PipelineIsland --record "$FRAMES" >/dev/null
+"$PIPELINE_ISLAND_BINARY" --record "$FRAMES" >/dev/null
 
 COUNT=$(find "$FRAMES" -name 'frame-*.png' | wc -l | tr -d ' ')
 if [ "$COUNT" -lt 10 ]; then

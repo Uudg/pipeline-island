@@ -6,6 +6,8 @@ public enum PipelineScope: String, Sendable, CaseIterable, Codable {
     case mine
     /// Projects belonging to the groups the user has selected.
     case groups
+    /// Specific projects the user has selected.
+    case projects
     /// Every project the user is a member of. The original behaviour.
     case all
 
@@ -13,6 +15,7 @@ public enum PipelineScope: String, Sendable, CaseIterable, Codable {
         switch self {
         case .mine: return "My projects only"
         case .groups: return "Selected organizations"
+        case .projects: return "Selected projects"
         case .all: return "Everything I have access to"
         }
     }
@@ -21,7 +24,27 @@ public enum PipelineScope: String, Sendable, CaseIterable, Codable {
         switch self {
         case .mine: return "Projects in your own namespace."
         case .groups: return "Projects belonging to the groups you pick below."
+        case .projects: return "Only the projects you pick below."
         case .all: return "Every project you are a member of, personal and organizational."
+        }
+    }
+
+    func includes(
+        _ project: Project,
+        groups: Set<String> = [],
+        projects: Set<String> = [],
+        username: String? = nil
+    ) -> Bool {
+        switch self {
+        case .all:
+            return true
+        case .mine:
+            return username.map { project.isPersonal(of: $0) } ?? false
+        case .groups:
+            guard let group = project.groupPath else { return false }
+            return groups.contains { group == $0 || group.hasPrefix($0 + "/") }
+        case .projects:
+            return projects.contains(project.id)
         }
     }
 }

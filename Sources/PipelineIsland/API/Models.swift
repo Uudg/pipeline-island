@@ -5,6 +5,7 @@ import Foundation
 /// Pipeline / stage / job status as returned by the GitLab GraphQL API.
 public enum PipelineStatus: String, Codable, Sendable, CaseIterable {
     case created = "CREATED"
+    case waitingForCallback = "WAITING_FOR_CALLBACK"
     case waitingForResource = "WAITING_FOR_RESOURCE"
     case preparing = "PREPARING"
     case pending = "PENDING"
@@ -31,7 +32,7 @@ public enum PipelineStatus: String, Codable, Sendable, CaseIterable {
         switch self {
         case .created, .pending, .running, .waitingForResource, .preparing:
             return true
-        case .success, .failed, .canceling, .canceled, .skipped, .manual,
+        case .success, .failed, .canceling, .waitingForCallback, .canceled, .skipped, .manual,
              .scheduled, .unknown:
             return false
         }
@@ -90,9 +91,9 @@ public struct Pipeline: Codable, Sendable, Hashable, Identifiable {
     public let duration: Int?
     public let startedAt: Date?
     public let finishedAt: Date?
-    public let detailedStatus: DetailedStatus?
-    public let stages: Connection<Stage>?
-    public let jobs: Connection<Job>?
+    public private(set) var detailedStatus: DetailedStatus?
+    public private(set) var stages: Connection<Stage>?
+    public private(set) var jobs: Connection<Job>?
     /// Who triggered this run. Nil for schedules and some system triggers.
     public let user: UserRef?
 
@@ -144,6 +145,9 @@ public struct Pipeline: Codable, Sendable, Hashable, Identifiable {
     public var stageList: [Stage] { stages?.nodes ?? [] }
     public var jobList: [Job] { jobs?.nodes ?? [] }
     public var isActive: Bool { status.isActive }
+    // Some newer server states cannot be requested as filters on older instances.
+    var requiresFollowUp: Bool { isActive || status == .canceling || status == .waitingForCallback }
+
     public var runningJobs: [Job] { jobList.filter { $0.status == .running } }
     public var failedJobs: [Job] { jobList.filter { $0.status == .failed } }
 
@@ -171,34 +175,31 @@ public struct Pipeline: Codable, Sendable, Hashable, Identifiable {
         return Date().timeIntervalSince(startedAt)
     }
 
-    /// Web URL for click-through.
-    ///
-    /// Uses the server-supplied `path` whenever present. The `iid`-based fallback
-    /// is **wrong for gitlab.com** — pipeline URLs key off the global id — and is
-    /// kept only so fixtures without a `path` still produce something.
+    /// The GitLab path contains a global ID. A local iid cannot replace it.
     public func webURL(host: String) -> URL? {
-        var base = host.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !base.isEmpty else { return nil }
-        if !base.contains("://") { base = "https://" + base }
-        while base.hasSuffix("/") { base.removeLast() }
-
-        if let path, !path.isEmpty {
-            return URL(string: base + path)
-        }
-        guard !projectPath.isEmpty else { return nil }
-        return URL(string: "\(base)/\(projectPath)/-/pipelines/\(iid)")
+        guard let origin = GitLabHost(host)?.origin, let path,
+              path.hasPrefix("/"), !path.hasPrefix("//") else { return nil }
+        return URL(string: origin + path)
     }
 
-    /// Change signature for dedupe: `iid|status|stages|runningJobs`.
+    /// Change signature for animating pipeline content.
     public var signature: String {
-        let stagePart = stageList
-            .map { "\($0.name):\($0.status.rawValue)" }
-            .joined(separator: ",")
-        let runningPart = runningJobs
-            .map(\.name)
-            .sorted()
-            .joined(separator: ",")
-        return "\(projectPath)#\(iid)|\(status.rawValue)|\(stagePart)|\(runningPart)"
+        String(hashValue)
+    }
+
+    func isVisible(at date: Date) -> Bool {
+        if isActive { return true }
+        guard let finishedAt else { return false }
+        let linger: TimeInterval = status == .failed ? 600 : 30
+        return date.timeIntervalSince(finishedAt) < linger
+    }
+
+    func withDetails(from previous: Pipeline) -> Pipeline {
+        var result = self
+        result.detailedStatus = previous.detailedStatus
+        result.stages = previous.stages
+        result.jobs = previous.jobs
+        return result
     }
 }
 
@@ -253,6 +254,19 @@ public struct Project: Codable, Sendable, Hashable, Identifiable {
         group == nil && namespace?.fullPath == username
     }
 
+    func withPipelines(_ pipelines: [Pipeline]) -> Project {
+        Project(
+            fullPath: fullPath,
+            pipelines: Connection(nodes: pipelines.map { pipeline in
+                var stamped = pipeline
+                stamped.projectPath = fullPath
+                return stamped
+            }),
+            group: group,
+            namespace: namespace
+        )
+    }
+
     /// Last path component — what the island pill shows.
     public var shortName: String {
         fullPath.split(separator: "/").last.map(String.init) ?? fullPath
@@ -264,9 +278,11 @@ public struct Project: Codable, Sendable, Hashable, Identifiable {
 /// Generic `{ nodes: [...] }` wrapper used everywhere in GitLab's GraphQL schema.
 public struct Connection<T: Codable & Sendable>: Codable, Sendable {
     public let nodes: [T]
+    let pageInfo: PageInfo?
 
     public init(nodes: [T]) {
         self.nodes = nodes
+        self.pageInfo = nil
     }
 
     public init(from decoder: any Decoder) throws {
@@ -275,13 +291,19 @@ public struct Connection<T: Codable & Sendable>: Codable, Sendable {
         // permission-limited connections. Drop entries that don't decode.
         let raw = try container.decodeIfPresent([Lenient<T>].self, forKey: .nodes) ?? []
         self.nodes = raw.compactMap(\.value)
+        self.pageInfo = try container.decodeIfPresent(PageInfo.self, forKey: .pageInfo)
     }
 
-    private enum CodingKeys: String, CodingKey { case nodes }
+    private enum CodingKeys: String, CodingKey { case nodes, pageInfo }
 }
 
 extension Connection: Hashable where T: Hashable {}
 extension Connection: Equatable where T: Equatable {}
+
+struct PageInfo: Codable, Sendable, Hashable {
+    let hasNextPage: Bool
+    let endCursor: String?
+}
 
 /// Decodes `T`, or nil when the element is null or malformed.
 struct Lenient<T: Decodable>: Decodable {

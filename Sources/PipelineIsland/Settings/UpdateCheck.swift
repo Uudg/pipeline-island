@@ -2,7 +2,7 @@ import AppKit
 
 /// Checks GitHub for a newer release.
 ///
-/// Read-only and opt-in: it never downloads or installs anything, it just
+/// Read-only: it never downloads or installs anything, it just
 /// notices that a newer tag exists and points at the release page. Homebrew
 /// does the actual upgrading.
 @MainActor
@@ -20,11 +20,23 @@ enum UpdateCheck {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.0.0"
     }
 
+    /// Sleep until the next due check instead of polling while idle.
+    static func schedule() -> Task<Void, Never> {
+        Task {
+            while !Task.isCancelled {
+                checkIfDue()
+                let last = UserDefaults.standard.object(forKey: lastCheckKey) as? Date ?? Date()
+                let remaining = 86_400 - Date().timeIntervalSince(last)
+                try? await Task.sleep(for: .seconds(min(86_400, max(1, remaining))))
+            }
+        }
+    }
+
     /// Check at most once a day, in the background, failing silently.
     static func checkIfDue() {
         let defaults = UserDefaults.standard
         let last = defaults.object(forKey: lastCheckKey) as? Date ?? .distantPast
-        guard Date().timeIntervalSince(last) > 86_400 else {
+        guard !(0..<86_400).contains(Date().timeIntervalSince(last)) else {
             // Surface a previously-seen update without hitting the network.
             if let seen = defaults.string(forKey: latestSeenKey), isNewer(seen, than: currentVersion) {
                 availableVersion = seen
@@ -64,12 +76,16 @@ enum UpdateCheck {
         NSWorkspace.shared.open(pageURL)
     }
 
-    /// Semantic-ish comparison. Falls back to string inequality for tags that
-    /// are not three numbers.
+    /// The release script accepts only three numeric components.
     static func isNewer(_ candidate: String, than current: String) -> Bool {
-        let a = candidate.split(separator: ".").compactMap { Int($0) }
-        let b = current.split(separator: ".").compactMap { Int($0) }
-        guard a.count == 3, b.count == 3 else { return candidate != current }
+        func components(_ value: String) -> [Int] {
+            let parts = value.split(separator: ".", omittingEmptySubsequences: false)
+            guard parts.count == 3 else { return [] }
+            return parts.compactMap { Int($0) }
+        }
+        let a = components(candidate)
+        let b = components(current)
+        guard a.count == 3, b.count == 3 else { return false }
         for (lhs, rhs) in zip(a, b) where lhs != rhs { return lhs > rhs }
         return false
     }

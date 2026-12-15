@@ -70,7 +70,16 @@ enum Diagnostics {
         print()
 
         // --- is there anything to show ----------------------------------
-        print("token in keychain: \(TokenCache.shared.token() != nil ? "yes" : "NO — nothing will ever appear")")
+        if let host = GitLabHost(Preferences.shared.host) {
+            do {
+                let present = try Keychain.load(for: host) != nil
+                print("token for selected host: " + (present ? "yes" : "missing — connect in Settings"))
+            } catch {
+                print(error.localizedDescription)
+            }
+        } else {
+            print("invalid API host — correct it in Settings")
+        }
         print()
         print("Note: the island only appears while a pipeline is RUNNING, or")
         print("briefly after one finishes. If nothing is running, an empty")

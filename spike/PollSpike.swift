@@ -1,34 +1,6 @@
-#!/usr/bin/env swift
 import Foundation
-import Security
 
-func loadToken() -> String? {
-    let q: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
-        kSecAttrService as String: "com.pipelineisland.app",
-        kSecAttrAccount as String: "gitlab.com",
-        kSecReturnData as String: true, kSecMatchLimit as String: kSecMatchLimitOne]
-    var out: AnyObject?
-    guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess,
-          let d = out as? Data else { return nil }
-    return String(data: d, encoding: .utf8)
-}
-
-func gql(_ token: String, _ query: String) -> (Int, [String: Any]?) {
-    var req = URLRequest(url: URL(string: "https://gitlab.com/api/graphql")!)
-    req.httpMethod = "POST"
-    req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-    req.httpBody = try! JSONSerialization.data(withJSONObject: ["query": query])
-    var code = -1; var result: [String: Any]?
-    let sem = DispatchSemaphore(value: 0)
-    URLSession.shared.dataTask(with: req) { data, resp, _ in
-        defer { sem.signal() }
-        code = (resp as? HTTPURLResponse)?.statusCode ?? -1
-        if let d = data { result = try? JSONSerialization.jsonObject(with: d) as? [String: Any] }
-    }.resume()
-    sem.wait()
-    return (code, result)
-}
+guard let gitlab = LiveGitLab() else { exit(1) }
 
 let Q = """
 query {
@@ -43,8 +15,6 @@ query {
   }
 }
 """
-
-guard let token = loadToken() else { print("no token"); exit(1) }
 
 // ISO8601 wall clock for the log
 let fmt = DateFormatter(); fmt.dateFormat = "HH:mm:ss"
@@ -61,7 +31,9 @@ var interval: UInt32 = 5
 
 while Date() < deadline {
     let t0 = Date()
-    let (code, r) = gql(token, Q)
+    let response = try? await gitlab.request(Q)
+    let code = response?.0 ?? -1
+    let r = response.flatMap { try? JSONSerialization.jsonObject(with: $0.1) as? [String: Any] }
     let ms = Int(Date().timeIntervalSince(t0) * 1000)
     polls += 1; totalMs += ms
     guard code == 200,

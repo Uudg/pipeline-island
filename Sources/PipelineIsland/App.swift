@@ -16,6 +16,8 @@ enum PipelineIslandApp {
             CommandLineHarness.run(command: command, arguments: arguments)
         case "run":
             launchUI()
+        case "--snapshot-settings", "--snapshot-busy":
+            launchUI(snapshotPath: arguments.count > 2 ? arguments[2] : "preview.png")
         case "--snapshot":
             let out = arguments.count > 2 ? arguments[2] : "island.png"
             launchUI(snapshotPath: out)
@@ -55,7 +57,7 @@ enum PipelineIslandApp {
         case "--verify-ui":
             launchUI(verifyOnly: true)
         default:
-            print("usage: PipelineIsland [run | --demo | --demo-notch | --record <dir> | --record-notch <dir> | --verify-ui | --snapshot <path> | store <PAT> | migrate | delete | verify]")
+            print("usage: PipelineIsland [run | --demo | --demo-notch | --record <dir> | --record-notch <dir> | --verify-ui | --snapshot <path> | store | migrate <https-origin> | delete | verify]")
             exit(1)
         }
     }
@@ -99,15 +101,12 @@ enum PipelineIslandApp {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private let model = IslandModel()
-    private let monitor = PipelineMonitor(
-        client: GitLabClient(endpoint: GitLabClient.endpoint(for: Preferences.shared.host))
-    )
+    private let account = AccountSession()
+    private var monitor: PipelineMonitor?
     private var panelController: NotchPanelController?
-
-    /// Stream consumer.
     private var streamTask: Task<Void, Never>?
-    private var pumpTask: Task<Void, Never>?
-    private var visibilityTask: Task<Void, Never>?
+    private var scopeTask: Task<Void, Never>?
+    private var sleeping = false
 
     private let verifyOnly: Bool
     private let snapshotPath: String?
@@ -119,10 +118,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let snapshotNotch: Bool
     private var demoTask: Task<Void, Never>?
     private var recorder: DemoRecorder?
-    private var preferencesTask: Task<Void, Never>?
     private var statusItem: StatusItemController?
     private var settingsWindow: SettingsWindowController?
-    private var appearanceObserver: NSObjectProtocol?
 
     init(verifyOnly: Bool, snapshotPath: String?, demo: Bool = false, recordTo: String? = nil, recordNotch: Bool = false, snapshotMulti: Bool = false, snapshotFailure: Bool = false, snapshotNotch: Bool = false) {
         self.verifyOnly = verifyOnly
@@ -155,26 +152,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
-        settingsWindow = SettingsWindowController(
-            model: model,
-            onTokenChanged: { [weak self] in
-                TokenCache.shared.invalidate()
-                Haptics.resetBaseline()
-                self?.refreshNow()
-            }
-        )
-        Haptics.isEnabled = Preferences.shared.haptics
+        if !demo {
+            settingsWindow = SettingsWindowController(model: model, account: account)
+            account.onChange = { [weak self] client in self?.replaceMonitor(client) }
+        }
+        Haptics.isEnabled = !demo && Preferences.shared.haptics
         statusItem = StatusItemController(
             model: model,
+            demo: demo,
             onOpenSettings: { [weak self] in self?.settingsWindow?.show() },
             onRefresh: { [weak self] in self?.refreshNow() },
             onQuit: { NSApplication.shared.terminate(nil) }
         )
+        if recordTo == nil { model.onChange = { [weak self] in self?.syncPanel() } }
+        observePreferences()
 
         if demo {
             // Scripted local data only — no monitor, no network, no keychain.
             print("demo mode: scripted pipelines, no GitLab calls")
-            TokenCache.shared.isDisabled = true
             if let recordTo {
                 demoTask = recordNotch
                     ? DemoData.runForNotchRecording(model: model)
@@ -188,153 +183,128 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 return
             }
             demoTask = DemoData.run(model: model)
-            observeModelForLayout()
             return
         }
 
-        startMonitoring()
-        observeModelForLayout()
         observeAppLifecycle()
-        observePreferences()
+        observeScope()
+        Task {
+            await account.restore()
+            if account.client == nil {
+                statusItem?.sync()
+                if !UserDefaults.standard.bool(forKey: "account.didShowSetup") {
+                    UserDefaults.standard.set(true, forKey: "account.didShowSetup")
+                    settingsWindow?.show()
+                }
+            }
+        }
     }
 
-    /// Push the configured pipeline scope into the monitor.
-    private func applyScope() {
-        let monitor = self.monitor
-        let scope = Preferences.shared.scope
-        let groups = Preferences.shared.selectedGroups
-        let username = Preferences.shared.username
-        let author = Preferences.shared.authorScope
-        Task.detached { await monitor.setScope(scope, groups: groups, author: author, username: username) }
-    }
-
-    /// Force an immediate poll — used after a token change or a manual refresh.
     private func refreshNow() {
-        let monitor = self.monitor
-        Task.detached { await monitor.refreshNow() }
+        guard let monitor else { settingsWindow?.show(); return }
+        Task { await monitor.refreshNow() }
     }
 
-    /// Push preference changes into the parts of the app that read them.
+    /// Re-arm only when an observed setting changes. No idle polling.
     private func observePreferences() {
-        var lastScreen = Preferences.shared.screenPreference
-        var lastAppearance = Preferences.shared.appearance
-        var lastScope = Preferences.shared.scope
-        var lastGroups = Preferences.shared.selectedGroups
-        var lastAuthor = Preferences.shared.authorScope
-        var pushedUsername: String?
-
-        // Push the stored scope in immediately, before the first poll lands.
-        applyScope()
-
-        appearanceObserver = NotificationCenter.default.addObserver(
-            forName: .pipelineIslandAppearanceDidChange,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated {
-                lastAppearance = Preferences.shared.appearance
+        let prefs = Preferences.shared
+        withObservationTracking {
+            let screen = prefs.screenPreference
+            if panelController?.screenPreference != screen { panelController?.screenPreference = screen }
+            _ = prefs.appearance
+        } onChange: { [weak self] in
+            Task { @MainActor in
                 self?.panelController?.applyAppearancePreference()
+                self?.observePreferences()
             }
         }
+    }
 
-        preferencesTask = Task { [weak self] in
-            while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 1_000_000_000)
+    private func observeScope() {
+        let prefs = Preferences.shared
+        withObservationTracking {
+            _ = (prefs.scope, prefs.selectedGroups, prefs.authorScope, prefs.selectedProjects)
+        } onChange: { [weak self] in
+            Task { @MainActor in
                 guard let self else { return }
-
-                let screen = Preferences.shared.screenPreference
-                if screen != lastScreen {
-                    lastScreen = screen
-                    self.panelController?.screenPreference = screen
-                }
-
-                let appearance = Preferences.shared.appearance
-                if appearance != lastAppearance {
-                    lastAppearance = appearance
-                    self.panelController?.applyAppearancePreference()
-                }
-
-                let scope = Preferences.shared.scope
-                let groups = Preferences.shared.selectedGroups
-                let username = Preferences.shared.username
-                let author = Preferences.shared.authorScope
-                if scope != lastScope || groups != lastGroups
-                    || author != lastAuthor || username != pushedUsername {
-                    lastScope = scope
-                    lastGroups = groups
-                    lastAuthor = author
-                    pushedUsername = username
-                    self.applyScope()
+                self.observeScope()
+                guard let monitor = self.monitor else { return }
+                self.scopeTask?.cancel()
+                Haptics.resetBaseline()
+                self.scopeTask = Task { [weak self] in
+                    guard !Task.isCancelled else { return }
+                    await self?.applyScope(to: monitor)
                 }
             }
         }
+    }
+
+    private func applyScope(to monitor: PipelineMonitor) async {
+        let prefs = Preferences.shared
+        await monitor.setScope(prefs.scope, groups: prefs.selectedGroups, author: prefs.authorScope,
+                               username: prefs.username, projects: prefs.selectedProjects)
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         streamTask?.cancel()
-        pumpTask?.cancel()
-        visibilityTask?.cancel()
-        preferencesTask?.cancel()
+        scopeTask?.cancel()
         demoTask?.cancel()
         statusItem?.invalidate()
-        if let appearanceObserver {
-            NotificationCenter.default.removeObserver(appearanceObserver)
-        }
+        panelController?.invalidate()
     }
 
-    // MARK: - Monitor wiring
-
-    /// Subscribe first, then start.
-    private func startMonitoring() {
-        let monitor = self.monitor
-        let model = self.model
-
-        let consumer = Task.detached {
-            let stream = await monitor.stateStream()
-            let pump = Task.detached { await monitor.start() }
-
+    /// A late response from an old session must never enter a new account's UI.
+    private func replaceMonitor(_ client: GitLabClient?) {
+        streamTask?.cancel()
+        scopeTask?.cancel()
+        if let old = monitor { Task { await old.stop() } }
+        monitor = nil
+        Haptics.resetBaseline()
+        model.isExpanded = false
+        model.hasAccount = client != nil
+        model.apply(MonitorState())
+        guard let client else { return }
+        let current = PipelineMonitor(client: client)
+        monitor = current
+        streamTask = Task { [weak self] in
+            await self?.applyScope(to: current)
+            await current.setSuspended(self?.sleeping ?? false)
+            let stream = await current.stateStream()
+            guard !Task.isCancelled else { return }
+            await current.start()
             for await state in stream {
-                await MainActor.run { model.apply(state) }
+                guard !Task.isCancelled, let self, self.monitor === current else { break }
+                if state.error == nil, state.lastUpdate != nil {
+                    if let username = state.username, Preferences.shared.username != username {
+                        Preferences.shared.username = username
+                    }
+                    if !self.sleeping { Haptics.pipelinesChanged(state.pipelines) }
+                }
+                self.model.apply(state)
             }
-            pump.cancel()
-        }
-        streamTask = consumer
-    }
-
-    /// Poll the model's derived visibility and keep the panel in sync.
-    private func observeModelForLayout() {
-        visibilityTask = Task { [weak self] in
-            while !Task.isCancelled {
-                self?.syncPanel()
-                try? await Task.sleep(nanoseconds: 500_000_000)
-            }
+            await current.stop()
         }
     }
 
     private func syncPanel() {
-        guard let controller = panelController else { return }
-        controller.refreshInteractiveRegion()
-        controller.setVisible(model.isVisible)
+        panelController?.refreshInteractiveRegion()
+        panelController?.setVisible(model.isVisible)
+        statusItem?.sync()
     }
 
-    /// Slow the poll cadence down when the machine is not being looked at.
     private func observeAppLifecycle() {
         let workspace = NSWorkspace.shared.notificationCenter
-
-        workspace.addObserver(
-            forName: NSWorkspace.screensDidSleepNotification,
-            object: nil, queue: .main
-        ) { [monitor] _ in
-            Task.detached { await monitor.setSuspended(true) }
-        }
-
-        workspace.addObserver(
-            forName: NSWorkspace.screensDidWakeNotification,
-            object: nil, queue: .main
-        ) { [monitor] _ in
-            Task.detached {
-                await monitor.setSuspended(false)
-                await monitor.refreshNow()
+        for (name, asleep) in [(NSWorkspace.screensDidSleepNotification, true),
+                               (NSWorkspace.screensDidWakeNotification, false)] {
+            workspace.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in
+                    guard let self else { return }
+                    self.sleeping = asleep
+                    Haptics.resetBaseline()
+                    guard let monitor = self.monitor else { return }
+                    await monitor.setSuspended(asleep)
+                    if !asleep { await monitor.refreshNow(explicit: false) }
+                }
             }
         }
     }
@@ -342,12 +312,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: - Actions
 
     private func open(_ pipeline: Pipeline) {
-        guard let url = pipeline.webURL(host: Preferences.shared.webHost) else { return }
+        guard !demo, model.relevantPipelines.contains(where: { $0.id == pipeline.id }),
+              let url = pipeline.webURL(host: Preferences.shared.webHost) else { return }
         NSWorkspace.shared.open(url)
     }
 
     /// Render both island states offscreen to a PNG for review.
     private func runSnapshot(to path: String) {
+        let mode = CommandLine.arguments.dropFirst().first
+        if mode == "--snapshot-settings" {
+            let prefs = Preferences(defaults: UserDefaults(suiteName: UUID().uuidString)!)
+            let settings = SettingsView(model: model, account: AccountSession(preferences: prefs),
+                                        preferences: prefs, onClose: {})
+            let view = NSHostingView(rootView: settings
+                .background(Color(nsColor: .windowBackgroundColor)))
+            view.frame = CGRect(x: 0, y: 0, width: 500, height: 640)
+            view.appearance = NSAppearance(named: .aqua)
+            view.layoutSubtreeIfNeeded()
+            guard let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { exit(1) }
+            view.cacheDisplay(in: view.bounds, to: rep)
+            guard let data = rep.representation(using: .png, properties: [:]) else { exit(1) }
+            do { try data.write(to: URL(fileURLWithPath: path)) } catch { print(error); exit(1) }
+            exit(0)
+        }
+        if mode == "--snapshot-busy" {
+            let projects = (1...9).flatMap { index in
+                DemoData.state(frame: DemoData.script[1], project: "acme/service-" + String(index),
+                               iid: String(index), ref: "main", startedAt: Date()).projects
+            }
+            model.apply(MonitorState(projects: projects, lastUpdate: Date()))
+            writeSnapshot(to: path)
+            return
+        }
         if snapshotMulti {
             Task { @MainActor in
                 model.apply(DemoData.concurrentState(tick: 1, withFailure: snapshotFailure))
@@ -356,10 +352,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
-        startMonitoring()
-
+        account.onChange = { [weak self] client in self?.replaceMonitor(client) }
         Task { @MainActor in
+            await account.restore()
             for _ in 0..<25 {
+                if account.client == nil || model.state.error != nil { break }
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
                 if !model.state.pipelines.isEmpty { break }
             }
@@ -538,75 +535,54 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
 // MARK: - CLI harness
 
-/// The pre-UI command surface, kept so a token can be provisioned headlessly.
+/// Read credentials from stdin so a token never has to appear in process arguments.
+@MainActor
 enum CommandLineHarness {
     static func run(command: String, arguments: [String]) {
-        switch command {
-        case "store":
-            guard arguments.count > 2 else {
-                print("usage: PipelineIsland store <PAT>")
-                exit(1)
-            }
-            do {
-                // The token is never printed, logged, or written to disk.
-                try Keychain.store(arguments[2])
-                print("token stored in Keychain (service \(Keychain.service), account \(Keychain.account))")
-            } catch {
-                print("keychain write failed: \(error.localizedDescription)")
-                exit(1)
-            }
-
-        case "migrate":
-            if Keychain.migrateLegacyItem() {
-                print("token migrated to the data-protection keychain")
-            } else if TokenCache.shared.token() != nil {
-                print("token already in the data-protection keychain — nothing to do")
-            } else {
-                print("no legacy token found. Run: PipelineIsland store <PAT>")
-                exit(1)
-            }
-
-        case "delete":
-            do {
-                try Keychain.delete()
-                print("token deleted")
-            } catch {
-                print("keychain delete failed: \(error.localizedDescription)")
-                exit(1)
-            }
-
-        case "verify":
-            Task {
-                let code = await verifyToken()
-                exit(code)
-            }
-            RunLoop.main.run()
-
-        default:
+        guard let host = GitLabHost(Preferences.shared.host) else {
+            print("Invalid API Host. Correct it in Settings.")
             exit(1)
         }
-    }
-
-    @MainActor
-    private static func verifyToken() async -> Int32 {
-        guard TokenCache.shared.token() != nil else {
-            print("No token in Keychain. Run: PipelineIsland store <PAT>")
-            return 1
+        Task {
+            do {
+                switch command {
+                case "delete":
+                    try Keychain.delete(for: host)
+                    print("Removed the token for \(host.origin).")
+                case "verify":
+                    guard let token = try Keychain.load(for: host) else { throw GitLabError.noToken }
+                    let client = GitLabClient(endpoint: host.endpoint, tokenProvider: { token })
+                    let user = try await client.verifyToken()
+                    let projects = try await client.fetchPipelines()
+                    print("Connected to \(host.origin) as \(user). \(projects.count) projects with pipelines.")
+                default:
+                    let source: AccountSession.Source
+                    if command == "migrate" {
+                        guard arguments.count == 3, GitLabHost(arguments[2]) == host else {
+                            print("Confirm the old token belongs to this server with PipelineIsland migrate \(host.origin)")
+                            exit(1)
+                        }
+                        source = .legacy
+                    } else {
+                        guard arguments.count == 2, isatty(STDIN_FILENO) == 0, let token = readLine() else {
+                            print("Pipe a token to PipelineIsland store for \(host.origin), or use Settings.")
+                            exit(1)
+                        }
+                        source = .pasted(token)
+                    }
+                    let account = AccountSession()
+                    let connected = await account.connect(host: host,
+                        webHost: GitLabHost(Preferences.shared.webHostOverride), source: source)
+                    if let message = account.message { print(message) }
+                    guard connected else { exit(1) }
+                    print("Stored the verified token for \(host.origin).")
+                }
+                exit(0)
+            } catch {
+                print(error.localizedDescription)
+                exit(1)
+            }
         }
-        let client = GitLabClient(endpoint: GitLabClient.endpoint(for: Preferences.shared.host))
-        do {
-            let username = try await client.verifyToken()
-            print("token OK — authenticated as \(username)")
-
-            let projects = try await client.fetchPipelines()
-            let pipelines = projects.flatMap(\.pipelineList)
-            let active = pipelines.filter(\.isActive).count
-            print("\(projects.count) projects, \(pipelines.count) pipelines, \(active) active")
-            return 0
-        } catch {
-            let message = (error as? GitLabError)?.errorDescription ?? error.localizedDescription
-            print("FAILED: \(message)")
-            return 1
-        }
+        RunLoop.main.run()
     }
 }

@@ -7,11 +7,7 @@ public enum Haptics {
     /// Master switch, mirrored from `Preferences`.
     public static var isEnabled = true
 
-    /// Whether a first poll has been seen.
-    private static var hasBaseline = false
-
-    /// Status of each pipeline as of the last poll, keyed by identity.
-    private static var lastStatus: [String: PipelineStatus] = [:]
+    private static var transitions = PipelineTransitions()
 
     private static func tap(_ pattern: NSHapticFeedbackManager.FeedbackPattern) {
         guard isEnabled else { return }
@@ -20,48 +16,11 @@ public enum Haptics {
 
     /// Called whenever the monitor emits new state.
     public static func pipelinesChanged(_ pipelines: [Pipeline]) {
-        var started = false
-        var succeeded = false
-        var failed = false
-
-        for pipeline in pipelines {
-            let identity = pipeline.identity
-            let previous = lastStatus[identity]
-            lastStatus[identity] = pipeline.status
-
-            guard previous != pipeline.status else { continue }
-
-            if pipeline.isActive, previous == nil {
-                started = true
-            } else if !pipeline.isActive, let previous, previous.isActive {
-                // A real completion: it was running last poll, it is not now.
-                if pipeline.status == .failed {
-                    failed = true
-                } else if pipeline.status == .success {
-                    succeeded = true
-                }
-            }
-        }
-
-        let live = Set(pipelines.map(\.identity))
-        lastStatus = lastStatus.filter { live.contains($0.key) }
-
-        guard hasBaseline else {
-            hasBaseline = true
-            return
-        }
-
-        // One tap per poll, most significant first.
-        if failed {
-            // Two beats, distinct from anything else the island does.
-            tap(.generic)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
-                MainActor.assumeIsolated { tap(.generic) }
-            }
-        } else if succeeded {
-            tap(.levelChange)
-        } else if started {
-            tap(.alignment)
+        switch transitions.consume(pipelines) {
+        case .failure: demoFailure()
+        case .success: demoSuccess()
+        case .start: demoStart()
+        case nil: break
         }
     }
 
@@ -72,8 +31,7 @@ public enum Haptics {
 
     /// Forget history, so switching accounts does not fire a burst of taps.
     public static func resetBaseline() {
-        hasBaseline = false
-        lastStatus.removeAll()
+        transitions = PipelineTransitions()
     }
 
     /// Whether this Mac has hardware that can actually produce a haptic.
@@ -100,5 +58,49 @@ public enum Haptics {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
             MainActor.assumeIsolated { tap(.generic) }
         }
+    }
+}
+
+/// Track changes separately from the hardware feedback so they can be tested offline.
+struct PipelineTransitions {
+    enum Event { case start, success, failure }
+    private var hasBaseline = false
+    private var lastStatus: [String: PipelineStatus] = [:]
+
+    mutating func consume(_ pipelines: [Pipeline]) -> Event? {
+        var started = false
+        var succeeded = false
+        var failed = false
+
+        for pipeline in pipelines {
+            let identity = pipeline.identity
+            let previous = lastStatus[identity]
+            lastStatus[identity] = pipeline.status
+
+            guard previous != pipeline.status else { continue }
+
+            if pipeline.isActive, previous?.isActive != true {
+                started = true
+            } else if !pipeline.isActive, let previous, previous.isActive {
+                // A real completion: it was running last poll, it is not now.
+                if pipeline.status == .failed {
+                    failed = true
+                } else if pipeline.status == .success {
+                    succeeded = true
+                }
+            }
+        }
+
+        let live = Set(pipelines.map(\.identity))
+        lastStatus = lastStatus.filter { live.contains($0.key) }
+
+        guard hasBaseline else {
+            hasBaseline = true
+            return nil
+        }
+
+        if failed { return .failure }
+        if succeeded { return .success }
+        return started ? .start : nil
     }
 }

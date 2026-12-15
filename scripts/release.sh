@@ -1,116 +1,131 @@
 #!/bin/bash
-# Cut a release and update the Homebrew cask in one command.
-#
-# The cask pins an exact version and sha256, so shipping an update is a
-# five-step dance: tag, wait for CI to publish the release, download the
-# tarball GitHub generated, hash it, then commit the new version and hash to
-# the tap. Doing that by hand already produced one broken cask — a re-cut tag
-# changed the tarball and the stale sha256 made `brew install` fail its
-# checksum for everyone.
-#
-# Usage:  ./scripts/release.sh 1.0.1
+# Check the release commit, publish its tag, and update the Homebrew cask.
+# Usage: ./scripts/release.sh [--check] 1.0.1
 
 set -euo pipefail
 
-VERSION="${1:-}"
+CHECK_ONLY=false
+if [ "${1:-}" = "--check" ]; then
+    CHECK_ONLY=true
+    shift
+fi
+
+if [ "$#" -ne 1 ] || ! [[ "$1" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    echo "usage: $0 [--check] <version>    e.g. $0 1.0.1" >&2
+    exit 1
+fi
+
+VERSION="$1"
+TAG="v$VERSION"
 REPO="Uudg/pipeline-island"
 TAP_REPO="Uudg/homebrew-tap"
 CASK="Casks/pipeline-island.rb"
-
-if [ -z "$VERSION" ]; then
-    echo "usage: $0 <version>    e.g. $0 1.0.1" >&2
-    exit 1
-fi
-if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-    echo "version must look like 1.2.3, got '$VERSION'" >&2
-    exit 1
-fi
+ARCHIVE="pipeline-island-$VERSION.tar.gz"
 
 cd "$(dirname "$0")/.."
 
-# --- preflight ---------------------------------------------------------
-if [ -n "$(git status --porcelain)" ]; then
-    echo "working tree is dirty — commit or stash first" >&2
-    git status --short >&2
+assert_clean_main() {
+    if [ "$(git symbolic-ref --quiet --short HEAD || true)" != "main" ]; then
+        echo "release requires a checkout of main" >&2
+        exit 1
+    fi
+    if [ -n "$(git status --porcelain)" ]; then
+        echo "working tree is dirty" >&2
+        git status --short >&2
+        exit 1
+    fi
+}
+
+assert_clean_main
+COMMIT=$(git rev-parse HEAD)
+if git show-ref --verify --quiet "refs/tags/$TAG"; then
+    echo "tag $TAG already exists locally" >&2
     exit 1
 fi
 
-if git rev-parse "v$VERSION" >/dev/null 2>&1; then
-    echo "tag v$VERSION already exists" >&2
+PLIST=Resources/Info.plist
+SOURCE_VERSION=$(git show "$COMMIT:$PLIST" | plutil -extract CFBundleShortVersionString raw -)
+if [ "$SOURCE_VERSION" != "$VERSION" ]; then
+    echo "commit $COMMIT has app version $SOURCE_VERSION, expected $VERSION" >&2
     exit 1
 fi
 
-echo "==> building and testing before tagging"
-swift build
-swift spike/CenteringVerify.swift >/dev/null
-swift spike/NotchPlacementVerify.swift >/dev/null
-make app >/dev/null
-echo "    ok"
+echo "==> testing $COMMIT for $TAG"
+make test
+make spikes-offline
+make CONFIG=release SCRATCH_PATH=.build SIGN_APP=0 app
+BUNDLED_VERSION=$(plutil -extract CFBundleShortVersionString raw .build/release/PipelineIsland.app/Contents/Info.plist)
+if [ "$BUNDLED_VERSION" != "$VERSION" ]; then
+    echo "built app has version $BUNDLED_VERSION, expected $VERSION" >&2
+    exit 1
+fi
 
-# --- tag ---------------------------------------------------------------
-echo "==> tagging v$VERSION"
-git push -q origin main
-git tag -a "v$VERSION" -m "v$VERSION"
-git push -q origin "v$VERSION"
+assert_clean_main
+if [ "$(git rev-parse HEAD)" != "$COMMIT" ]; then
+    echo "main changed during release checks" >&2
+    exit 1
+fi
 
-# --- wait for CI to publish the release --------------------------------
-echo "==> waiting for CI to publish the release"
+if $CHECK_ONLY; then
+    echo "$COMMIT passed release checks for $TAG"
+    exit 0
+fi
+
+REMOTE_MAIN=$(git ls-remote --exit-code origin refs/heads/main | cut -f1)
+if [ "$REMOTE_MAIN" != "$COMMIT" ]; then
+    echo "tested commit $COMMIT must already be on origin/main" >&2
+    exit 1
+fi
+REMOTE_TAG=$(git ls-remote --tags origin "refs/tags/$TAG")
+if [ -n "$REMOTE_TAG" ]; then
+    echo "tag $TAG already exists on origin" >&2
+    exit 1
+fi
+
+echo "==> tagging $COMMIT as $TAG"
+git tag -a "$TAG" "$COMMIT" -m "$TAG"
+git push -q origin "refs/tags/$TAG"
+
+echo "==> waiting for the release assets"
+RELEASE_DIR=$(mktemp -d)
+trap 'rm -rf "$RELEASE_DIR"' EXIT
 for _ in $(seq 1 60); do
-    if gh release view "v$VERSION" --repo "$REPO" >/dev/null 2>&1; then
-        echo "    release published"
+    if gh release download "$TAG" --repo "$REPO" --pattern "$ARCHIVE" \
+        --pattern sha256.txt --dir "$RELEASE_DIR" --clobber >/dev/null 2>&1 \
+        && [ -f "$RELEASE_DIR/$ARCHIVE" ] && [ -f "$RELEASE_DIR/sha256.txt" ]; then
         break
     fi
     sleep 10
 done
 
-if ! gh release view "v$VERSION" --repo "$REPO" >/dev/null 2>&1; then
-    echo "release never appeared — check: gh run list --repo $REPO" >&2
+if [ ! -f "$RELEASE_DIR/$ARCHIVE" ] || [ ! -f "$RELEASE_DIR/sha256.txt" ]; then
+    echo "release assets never appeared. Check: gh run list --repo $REPO" >&2
+    exit 1
+fi
+SHA=$(shasum -a 256 "$RELEASE_DIR/$ARCHIVE" | cut -d' ' -f1)
+PUBLISHED_SHA=$(awk -v archive="$ARCHIVE" '$2 == archive { print $1 }' "$RELEASE_DIR/sha256.txt")
+if [ "$SHA" != "$PUBLISHED_SHA" ]; then
+    echo "published archive does not match its checksum" >&2
     exit 1
 fi
 
-# --- hash the tarball GitHub actually serves ---------------------------
-# Hash what GitHub serves, not a locally built archive: they are not
-# byte-identical, and the cask is checked against the served file.
-echo "==> hashing the published tarball"
-TARBALL=$(mktemp)
-trap 'rm -f "$TARBALL"' EXIT
-curl -fsSL -o "$TARBALL" \
-    "https://github.com/$REPO/archive/refs/tags/v$VERSION.tar.gz"
-SHA=$(shasum -a 256 "$TARBALL" | cut -d' ' -f1)
-echo "    $SHA"
-
-# --- update the tap ----------------------------------------------------
 echo "==> updating the cask"
-TAP_DIR=$(mktemp -d)
-trap 'rm -f "$TARBALL"; rm -rf "$TAP_DIR"' EXIT
+TAP_DIR="$RELEASE_DIR/tap"
 gh repo clone "$TAP_REPO" "$TAP_DIR" -- -q
-
 cd "$TAP_DIR"
-/usr/bin/sed -i '' "s|^  version \".*\"|  version \"$VERSION\"|" "$CASK"
-/usr/bin/sed -i '' "s|^  sha256 \".*\"|  sha256 \"$SHA\"|" "$CASK"
 
-if [ -z "$(git status --porcelain)" ]; then
-    echo "    cask already up to date"
-else
+/usr/bin/sed -i '' \
+    -e "s|^  version \".*\"|  version \"$VERSION\"|" \
+    -e "s|^  sha256 \".*\"|  sha256 \"$SHA\"|" \
+    -e 's|^  url ".*"|  url "https://github.com/Uudg/pipeline-island/releases/download/v#{version}/pipeline-island-#{version}.tar.gz"|' \
+    -e 's|^  depends_on macos: .*|  depends_on macos: :sonoma|' \
+    "$CASK"
+
+if [ -n "$(git status --porcelain)" ]; then
     git add "$CASK"
-    git commit -q -m "pipeline-island $VERSION"
+    git commit -q -m "chore: update Pipeline Island to $VERSION"
     git push -q
-    echo "    pushed"
 fi
 
-# --- verify the cask actually resolves ---------------------------------
-echo "==> verifying"
-brew update-reset "$(brew --repository)/Library/Taps/uudg/homebrew-tap" >/dev/null 2>&1 || true
-brew tap uudg/tap >/dev/null 2>&1 || true
-INSTALLED_SHA=$(grep -oE '[a-f0-9]{64}' "$(brew --repository)/Library/Taps/uudg/homebrew-tap/$CASK" || echo "")
-if [ "$INSTALLED_SHA" = "$SHA" ]; then
-    echo "    tap serves the correct sha256"
-else
-    echo "    WARNING: tap sha ($INSTALLED_SHA) != release sha ($SHA)" >&2
-    echo "    it may just need a moment to propagate; re-check with:" >&2
-    echo "      brew info --cask Uudg/tap/pipeline-island" >&2
-fi
-
-echo
-echo "v$VERSION is out. Users update with:"
+echo "$TAG is out. Users update with:"
 echo "  brew upgrade --cask pipeline-island"

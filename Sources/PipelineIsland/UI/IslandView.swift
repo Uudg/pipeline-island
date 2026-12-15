@@ -10,6 +10,7 @@ struct IslandView: View {
     var notchHeight: CGFloat = 0
     /// Notch width, so the resting island is never narrower than the cutout.
     var notchWidth: CGFloat = 0
+    var canvasHeight: CGFloat = 422
     let onOpen: (Pipeline) -> Void
     let onQuit: () -> Void
     /// Routed through the controller so the resize is sequenced around the animation.
@@ -109,7 +110,7 @@ struct IslandView: View {
     private var restBadge: some View {
         HStack(spacing: 4) {
             Spacer(minLength: 0)
-            if let pipeline = model.headline {
+            if let pipeline = model.headline, model.state.error == nil {
                 if pipeline.isActive {
                     ActivityGlyph(color: palette.color(for: pipeline.status))
                 } else {
@@ -217,11 +218,11 @@ struct IslandView: View {
                 }
 
                 // Overflow, when more pipelines are live than the pill will show.
-                if model.hiddenPipelineCount > 0 {
+                if model.hiddenPipelineCount > 0 && !model.isExpanded {
                     HStack {
                         Spacer()
                         Text("+\(model.hiddenPipelineCount) more — hover to see all")
-                            .font(.system(size: 9))
+                            .font(.system(size: 10))
                             .foregroundStyle(palette.tertiaryText)
                         Spacer()
                     }
@@ -257,16 +258,37 @@ struct IslandView: View {
 
     // MARK: - Expanded panel
 
+    @ViewBuilder
+    private var detailRows: some View {
+        ForEach(model.expandedDetail) { pipeline in
+            StageDetail(pipeline: pipeline)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+                .onTapGesture { onOpen(pipeline) }
+                .accessibilityAddTraits(.isButton)
+                .accessibilityAction { onOpen(pipeline) }
+                .help("Open " + pipeline.projectPath + " #" + pipeline.iid)
+        }
+    }
+
     private var expanded: some View {
         VStack(alignment: .leading, spacing: 2) {
-            ForEach(model.expandedDetail) { pipeline in
-                StageDetail(pipeline: pipeline)
-                    .transition(
-                        .asymmetric(
-                            insertion: .move(edge: .top).combined(with: .opacity),
-                            removal: .opacity
-                        )
-                    )
+            if !model.expandedDetail.isEmpty {
+                let rows = model.state.error == nil ? max(1, model.collapsedPipelines.count) : 1
+                let available = max(60, canvasHeight - notchHeight - CGFloat(rows) * 33 - 40)
+                ViewThatFits(in: .vertical) {
+                    if model.expandedDetail.count <= 4 {
+                        VStack(spacing: 2) { detailRows }
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    ScrollView {
+                        LazyVStack(spacing: 2) { detailRows }
+                            .padding(.bottom, 8)
+                    }
+                    .scrollBounceBehavior(.basedOnSize)
+                    .frame(height: available)
+                }
+                .frame(maxHeight: available)
             }
 
             if model.expandedDetail.isEmpty {
@@ -287,11 +309,16 @@ struct IslandView: View {
                     Text("connecting…")
                 }
                 Spacer()
+                if let issue = model.state.detailError {
+                    Text("Job details unavailable").foregroundStyle(palette.warning).help(issue)
+                } else if model.hiddenPipelineCount > 0 {
+                    Text("\(model.expandedDetail.count) runs · Scroll for more")
+                }
                 Button("Quit", action: onQuit)
                     .buttonStyle(.plain)
                     .foregroundStyle(palette.secondaryText)
             }
-            .font(.system(size: 9))
+            .font(.system(size: 10))
             .foregroundStyle(palette.tertiaryText)
             .padding(.horizontal, 10)
             .padding(.bottom, 6)
@@ -325,7 +352,7 @@ struct StageDetail: View {
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(palette.secondaryText)
                 Text("#\(pipeline.iid)")
-                    .font(.system(size: 9, design: .monospaced))
+                    .font(.system(size: 10, design: .monospaced))
                     .foregroundStyle(palette.tertiaryText)
                 Spacer(minLength: 0)
             }
@@ -450,7 +477,7 @@ struct PipelineLine: View {
             if let ref = pipeline.ref {
                 Text(ref)
                     .font(.system(size: 10, design: .monospaced))
-                    .foregroundStyle(palette.secondaryText.opacity(0.85))
+                    .foregroundStyle(palette.secondaryText)
                     .lineLimit(1)
                     .truncationMode(.middle)
                     .layoutPriority(1)

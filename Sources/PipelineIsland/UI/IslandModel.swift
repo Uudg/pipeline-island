@@ -26,7 +26,11 @@ public enum IslandMood: Sendable, Equatable {
 @Observable
 public final class IslandModel {
     public private(set) var state = MonitorState()
-    public var isExpanded = false
+    @ObservationIgnored var onChange: (() -> Void)?
+    var hasAccount = false
+    public var isExpanded = false {
+        didSet { if oldValue != isExpanded { onChange?() } }
+    }
 
     /// Ticks each second so elapsed times count up between polls.
     public private(set) var now = Date()
@@ -47,29 +51,17 @@ public final class IslandModel {
     public init() {}
 
     public func apply(_ newState: MonitorState) {
+        now = Date()
         state = newState
-
         updateTicker()
+        onChange?()
     }
 
     // MARK: - Derived UI state
 
     /// Pipelines the island cares about.
     public var relevantPipelines: [Pipeline] {
-        let live = state.pipelines.filter { pipeline in
-            // Anything actually in flight, always.
-            if pipeline.isActive { return true }
-
-            guard let finished = pipeline.finishedAt else { return false }
-            let age = now.timeIntervalSince(finished)
-
-            switch pipeline.status {
-            case .failed:
-                return age < failedLinger
-            default:
-                return age < finishedLinger
-            }
-        }
+        let live = state.pipelines.filter { $0.isVisible(at: now) }
         return live.sorted { lhs, rhs in
             if lhs.isActive != rhs.isActive { return lhs.isActive }
             let lhsFailed = lhs.status == .failed
@@ -134,7 +126,7 @@ public final class IslandModel {
 
     /// Pipelines to draw stage detail for when expanded.
     public var expandedDetail: [Pipeline] {
-        Array(relevantPipelines.prefix(6))
+        relevantPipelines
     }
 
     /// Whether the panel should be on screen at all.
@@ -171,8 +163,10 @@ public final class IslandModel {
             tickTask = Task { [weak self] in
                 while !Task.isCancelled {
                     try? await Task.sleep(nanoseconds: 1_000_000_000)
-                    guard let self else { return }
+                    guard !Task.isCancelled, let self else { return }
+                    let previousCount = self.relevantPipelines.count
                     self.now = Date()
+                    if previousCount != self.relevantPipelines.count { self.onChange?() }
                     if self.relevantPipelines.isEmpty {
                         self.stopTicker()
                         return

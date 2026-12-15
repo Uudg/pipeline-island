@@ -1,25 +1,6 @@
-#!/usr/bin/env swift
 import Foundation
-import Security
 
-func loadToken() -> String? {
-    for dp in [true, false] {
-        var q: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: "com.pipelineisland.app",
-            kSecAttrAccount as String: "gitlab.com",
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne,
-        ]
-        q[kSecUseDataProtectionKeychain as String] = dp
-        var out: AnyObject?
-        if SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess,
-           let d = out as? Data { return String(data: d, encoding: .utf8) }
-    }
-    return nil
-}
-
-guard let token = loadToken() else { print("no token"); exit(1) }
+guard let gitlab = LiveGitLab() else { exit(1) }
 
 let query = """
 query {
@@ -34,21 +15,11 @@ query {
 }
 """
 
-var req = URLRequest(url: URL(string: "https://gitlab.com/api/graphql")!)
-req.httpMethod = "POST"
-req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-req.httpBody = try! JSONSerialization.data(withJSONObject: ["query": query])
-
-let sem = DispatchSemaphore(value: 0)
-var payload: [String: Any]?
-URLSession.shared.dataTask(with: req) { d, _, _ in
-    defer { sem.signal() }
-    if let d { payload = try? JSONSerialization.jsonObject(with: d) as? [String: Any] }
-}.resume()
-sem.wait()
-
-guard let nodes = ((((payload?["data"] as? [String: Any])?["projects"] as? [String: Any])?["nodes"]) as? [[String: Any]]) else {
+guard let (code, data) = try? await gitlab.request(query), code == 200,
+      let payload = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+      let result = payload["data"] as? [String: Any],
+      let projects = result["projects"] as? [String: Any],
+      let nodes = projects["nodes"] as? [[String: Any]] else {
     print("query failed"); exit(1)
 }
 
@@ -61,6 +32,7 @@ let iso = ISO8601DateFormatter()
 iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
 let isoPlain = ISO8601DateFormatter()
 
+@MainActor
 func parse(_ s: String?) -> Date? {
     guard let s else { return nil }
     return iso.date(from: s) ?? isoPlain.date(from: s)

@@ -5,21 +5,27 @@ public struct MonitorState: Sendable, Equatable {
     public var projects: [Project]
     public var lastUpdate: Date?
     public var error: String?
+    public var detailError: String? = nil
     public var isPolling: Bool
+    public var unfilteredProjects: [Project]
+    public var username: String?
 
     public init(
         projects: [Project] = [],
         lastUpdate: Date? = nil,
         error: String? = nil,
-        isPolling: Bool = false
+        isPolling: Bool = false,
+        unfilteredProjects: [Project] = [],
+        username: String? = nil
     ) {
         self.projects = projects
         self.lastUpdate = lastUpdate
         self.error = error
         self.isPolling = isPolling
+        self.unfilteredProjects = unfilteredProjects
+        self.username = username
     }
 
-    /// Every pipeline across every project, newest activity first.
     public var pipelines: [Pipeline] {
         projects.flatMap(\.pipelineList)
     }
@@ -36,12 +42,9 @@ public struct MonitorState: Sendable, Equatable {
         pipelines.contains(where: \.isActive)
     }
 
-    /// Combined change signature. The monitor only emits when this differs.
+    /// Content changes drive the UI's animation independently of poll timestamps.
     public var signature: String {
-        let body = pipelines
-            .map(\.signature)
-            .sorted()
-            .joined(separator: ";")
+        let body = pipelines.map(\.signature).joined(separator: ";")
         return "\(body)|err:\(error ?? "")"
     }
 }
@@ -50,7 +53,6 @@ public struct MonitorState: Sendable, Equatable {
 public actor PipelineMonitor {
     public struct Cadence: Sendable {
         public var active: TimeInterval = 5
-        /// Idle cadence.
         public var idle: TimeInterval = 10
         public var suspended: TimeInterval = 60
         public var backoffBase: TimeInterval = 5
@@ -60,43 +62,41 @@ public actor PipelineMonitor {
     }
 
     private let client: GitLabClient
-    private var cadence: Cadence
-
+    private let cadence: Cadence
     private var state = MonitorState()
-    private var lastSignature: String?
-    private var pollTask: Task<Void, Never>?
 
-    /// Consecutive retryable failures; drives the exponential backoff.
-    private var failureCount = 0
-    /// When true, poll at the suspended interval (screen asleep / app unfocused).
+    private var scheduledPoll: Task<Void, Never>?
+    private var inFlight: Task<Void, Never>?
+    private var generation = UUID()
+    private var acceptsRefreshes = true
     private var isSuspended = false
 
+    private var failureCount = 0
+    private var retryDeadline: Date?
+    private var serverRetryDeadline: Date?
+    private var credentialsRejected = false
+
     private var continuations: [UUID: AsyncStream<MonitorState>.Continuation] = [:]
+    private var lastEmitted = MonitorState()
 
-    /// Which projects the island reports on.
     private var scope: PipelineScope = .all
-    /// Groups selected when `scope == .groups`.
     private var selectedGroups: Set<String> = []
-    /// Whose runs to show, independent of which projects are watched.
+    private var selectedProjects: Set<String> = []
     private var authorScope: PipelineAuthorScope = .everyone
-    /// The signed-in user's namespace, needed to resolve `.mine`.
-    private var username: String?
 
-    public init(client: GitLabClient = GitLabClient(), cadence: Cadence = Cadence()) {
+    public init(client: GitLabClient, cadence: Cadence = Cadence()) {
         self.client = client
         self.cadence = cadence
     }
 
     deinit {
-        pollTask?.cancel()
+        scheduledPoll?.cancel()
+        inFlight?.cancel()
         for continuation in continuations.values {
             continuation.finish()
         }
     }
 
-    // MARK: - Observation
-
-    /// A stream of state changes.
     public func stateStream() -> AsyncStream<MonitorState> {
         AsyncStream { continuation in
             let id = UUID()
@@ -115,144 +115,228 @@ public actor PipelineMonitor {
 
     public func currentState() -> MonitorState { state }
 
-    // MARK: - Control
-
     public func start() {
-        guard pollTask == nil else { return }
+        guard !state.isPolling else { return }
+        acceptsRefreshes = true
         state.isPolling = true
-
-        pollTask = Task.detached { [weak self] in
-            await self?.runLoop()
-        }
+        emitIfChanged()
+        scheduleNextPoll()
     }
 
     public func stop() {
-        pollTask?.cancel()
-        pollTask = nil
-        state.isPolling = false
-        emitIfChanged(force: true)
+        acceptsRefreshes = false
+        generation = UUID()
+        scheduledPoll?.cancel()
+        scheduledPoll = nil
+        inFlight?.cancel()
+        resetRetry()
+        state = MonitorState()
+        emitIfChanged()
     }
 
-    /// Screen asleep or app unfocused — slow down without tearing the loop down.
+    /// Slow the automatic cadence while the screen is asleep.
     public func setSuspended(_ suspended: Bool) {
+        guard isSuspended != suspended else { return }
         isSuspended = suspended
+        scheduleNextPoll()
     }
 
-    /// Configure which projects are watched.
+    /// Apply filters using the identity verified for this monitor's client.
     public func setScope(
         _ scope: PipelineScope,
         groups: Set<String>,
         author: PipelineAuthorScope = .everyone,
-        username: String?
+        username _: String?,
+        projects: Set<String> = []
     ) {
         self.scope = scope
-        self.selectedGroups = groups
-        self.authorScope = author
-        if let username { self.username = username }
-        state.projects = filtered(unfilteredProjects)
+        selectedGroups = groups
+        selectedProjects = projects
+        authorScope = author
+        state.projects = filtered(state.unfilteredProjects, username: state.username)
         emitIfChanged()
     }
 
-    /// Force an out-of-band poll, e.g. after the user saves a new token.
-    public func refreshNow() async {
-        await pollOnce()
+    /// Explicit refreshes retry rejected credentials and skip local backoff.
+    public func refreshNow(explicit: Bool = true) async {
+        guard acceptsRefreshes else { return }
+        if let inFlight {
+            await inFlight.value
+            return
+        }
+
+        let now = Date()
+        if let deadline = serverRetryDeadline, deadline > now { return }
+        if !explicit {
+            if credentialsRejected { return }
+            if let deadline = retryDeadline, deadline > now { return }
+        }
+
+        scheduledPoll?.cancel()
+        scheduledPoll = nil
+        let requestGeneration = generation
+        let task = Task<Void, Never> { [weak self] in
+            await self?.performPoll(generation: requestGeneration)
+        }
+        inFlight = task
+        await task.value
     }
 
-    // MARK: - Loop
+    private func scheduleNextPoll() {
+        scheduledPoll?.cancel()
+        scheduledPoll = nil
+        guard state.isPolling, inFlight == nil, !credentialsRejected else { return }
 
-    private func runLoop() async {
-        while !Task.isCancelled {
-            await pollOnce()
+        let delay: TimeInterval
+        if let retryDeadline {
+            delay = max(0, retryDeadline.timeIntervalSinceNow)
+        } else if state.lastUpdate == nil, state.error == nil {
+            delay = 0
+        } else if isSuspended {
+            delay = cadence.suspended
+        } else {
+            delay = state.hasActivePipeline ? cadence.active : cadence.idle
+        }
 
-            let delay = nextInterval()
+        scheduledPoll = Task { [weak self] in
             do {
-                try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                // Recheck long server delays periodically without risking a duration overflow.
+                try await Task.sleep(for: .seconds(min(delay, 86_400)))
+                try Task.checkCancellation()
             } catch {
-                return // cancelled
+                return
             }
+            await self?.runScheduledPoll()
         }
     }
 
-    private func pollOnce() async {
+    private func runScheduledPoll() async {
+        scheduledPoll = nil
+        await refreshNow(explicit: false)
+        if scheduledPoll == nil {
+            scheduleNextPoll()
+        }
+    }
+
+    private func performPoll(generation requestGeneration: UUID) async {
+        defer {
+            inFlight = nil
+            scheduleNextPoll()
+        }
+
         do {
-            let projects = try await client.fetchPipelines()
-            failureCount = 0
-            unfilteredProjects = projects
-            state.projects = filtered(projects)
+            let username: String
+            if let verified = state.username {
+                username = verified
+            } else {
+                username = try await client.verifyToken()
+                try Task.checkCancellation()
+            }
+            let previous = state.unfilteredProjects
+            let summaries = try await client.fetchSummaries(previous: previous)
+            try Task.checkCancellation()
+
+            let now = Date()
+            let visible = filtered(summaries, username: username)
+                .flatMap(\.pipelineList).filter { $0.isVisible(at: now) }
+            let previousRuns = Dictionary(previous.flatMap(\.pipelineList).map { ($0.id, $0) },
+                                          uniquingKeysWith: { first, _ in first })
+            let needDetails = visible.filter { pipeline in
+                pipeline.isActive || previousRuns[pipeline.id]?.status != pipeline.status
+                    || previousRuns[pipeline.id]?.jobs == nil
+            }
+            let updates: [String: Pipeline]
+            var detailError: String?
+            do {
+                updates = try await client.fetchRuns(needDetails, includeJobs: true)
+            } catch let error as GitLabError {
+                // A server can restrict the fields available in job detail queries.
+                // Keep showing fresh run summaries while respecting transport failures.
+                switch error {
+                case .graphQL, .decoding:
+                    updates = [:]
+                    detailError = error.localizedDescription
+                default:
+                    throw error
+                }
+            }
+            guard requestGeneration == generation, !Task.isCancelled else { return }
+            state.detailError = detailError
+
+            let result = summaries.map { project in
+                project.withPipelines(project.pipelineList.map { pipeline in
+                    if let updated = updates[pipeline.id] { return updated }
+                    if let cached = previousRuns[pipeline.id], cached.status == pipeline.status,
+                       pipeline.status.isTerminal, cached.jobs != nil {
+                        return pipeline.withDetails(from: cached)
+                    }
+                    return pipeline
+                })
+            }
+            resetRetry()
+            state.username = username
+            state.unfilteredProjects = result
+            state.projects = filtered(result, username: username)
             state.lastUpdate = Date()
             state.error = nil
-        } catch let error as GitLabError {
-            if error.isRetryable {
-                failureCount += 1
-            } else {
-                // Hard failure (bad token, bad query): stop hammering the API.
-                failureCount = 0
-            }
-            state.error = error.errorDescription
         } catch {
-            failureCount += 1
-            state.error = error.localizedDescription
+            guard requestGeneration == generation, !Task.isCancelled else { return }
+            recordFailure(error)
         }
         emitIfChanged()
     }
 
-    /// Poll cadence for the next tick.
-    private func nextInterval() -> TimeInterval {
-        if failureCount > 0 {
-            // 5, 10, 20, 40 ... capped at 5 minutes.
-            let factor = pow(2.0, Double(failureCount - 1))
-            return min(cadence.backoffBase * factor, cadence.backoffCeiling)
-        }
-        if isSuspended { return cadence.suspended }
-        return state.hasActivePipeline ? cadence.active : cadence.idle
+    private func resetRetry() {
+        failureCount = 0
+        retryDeadline = nil
+        serverRetryDeadline = nil
+        credentialsRejected = false
     }
 
-    /// Last unfiltered result, so a scope change can be applied without waiting for the next poll.
-    private var unfilteredProjects: [Project] = []
-
-    private func filtered(_ projects: [Project]) -> [Project] {
-        var result = projects
-
-        switch scope {
-        case .all:
-            break
-        case .mine:
-            if let username {
-                result = result.filter { $0.isPersonal(of: username) }
-            } else {
-                result = result.filter { $0.groupPath == nil }
-            }
-        case .groups:
-            result = result.filter { project in
-                guard let group = project.groupPath else { return false }
-                return selectedGroups.contains { group == $0 || group.hasPrefix($0 + "/") }
-            }
+    private func recordFailure(_ error: Error) {
+        state.error = error.localizedDescription
+        state.detailError = nil
+        credentialsRejected = false
+        let now = Date()
+        let gitLabError = error as? GitLabError
+        switch gitLabError {
+        case .unauthorized, .noToken:
+            resetRetry()
+            credentialsRejected = true
+            state.username = nil
+            state.unfilteredProjects = []
+            state.projects = []
+            state.lastUpdate = nil
+        case .rateLimited(let seconds?) where seconds > 0:
+            failureCount += 1
+            serverRetryDeadline = now.addingTimeInterval(seconds)
+            retryDeadline = serverRetryDeadline
+        default:
+            serverRetryDeadline = nil
+            failureCount += 1
+            let delay = min(cadence.backoffBase * pow(2, Double(failureCount - 1)), cadence.backoffCeiling)
+            retryDeadline = now.addingTimeInterval(delay)
         }
-
-        if authorScope == .me, let username {
-            result = result.compactMap { project in
-                let mine = project.pipelineList.filter { $0.wasTriggered(by: username) }
-                guard !mine.isEmpty else { return nil }
-                return Project(
-                    fullPath: project.fullPath,
-                    pipelines: Connection(nodes: mine),
-                    group: project.group,
-                    namespace: project.namespace
-                )
-            }
-        }
-        return result
     }
 
-    /// Dedupe gate: observers only wake when the signature actually moved.
-    private func emitIfChanged(force: Bool = false) {
-        let signature = state.signature
-        guard force || signature != lastSignature else { return }
-        lastSignature = signature
+    private func filtered(_ projects: [Project], username: String?) -> [Project] {
+        let matchingProjects = projects.filter {
+            scope.includes($0, groups: selectedGroups, projects: selectedProjects, username: username)
+        }
 
-        let snapshot = state
+        guard authorScope == .me else { return matchingProjects }
+        guard let username else { return [] }
+        return matchingProjects.compactMap { project in
+            let runs = project.pipelineList.filter { $0.wasTriggered(by: username) }
+            return runs.isEmpty ? nil : project.withPipelines(runs)
+        }
+    }
+
+    private func emitIfChanged() {
+        guard state != lastEmitted else { return }
+        lastEmitted = state
         for continuation in continuations.values {
-            continuation.yield(snapshot)
+            continuation.yield(state)
         }
     }
 }

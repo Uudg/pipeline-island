@@ -1,40 +1,6 @@
-#!/usr/bin/env swift
 import Foundation
-import Security
 
-let SERVICE = "com.pipelineisland.app", ACCOUNT = "gitlab.com"
-
-func loadToken() -> String? {
-    let q: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
-        kSecAttrService as String: SERVICE, kSecAttrAccount as String: ACCOUNT,
-        kSecReturnData as String: true, kSecMatchLimit as String: kSecMatchLimitOne]
-    var out: AnyObject?
-    guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess,
-          let d = out as? Data else { return nil }
-    return String(data: d, encoding: .utf8)
-}
-
-func gql(_ token: String, _ query: String) -> [String: Any]? {
-    var req = URLRequest(url: URL(string: "https://gitlab.com/api/graphql")!)
-    req.httpMethod = "POST"
-    req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-    req.httpBody = try! JSONSerialization.data(withJSONObject: ["query": query])
-    var result: [String: Any]?
-    let sem = DispatchSemaphore(value: 0)
-    let t0 = Date()
-    URLSession.shared.dataTask(with: req) { data, resp, _ in
-        defer { sem.signal() }
-        let ms = Int(Date().timeIntervalSince(t0) * 1000)
-        let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
-        print("   HTTP \(code) in \(ms)ms")
-        if let d = data { result = try? JSONSerialization.jsonObject(with: d) as? [String: Any] }
-    }.resume()
-    sem.wait()
-    return result
-}
-
-guard let token = loadToken() else { print("no token"); exit(1) }
+guard let gitlab = LiveGitLab() else { exit(1) }
 
 let Q = """
 query {
@@ -55,9 +21,15 @@ query {
 """
 
 print("=== project-centric pipeline query ===")
-guard let r = gql(token, Q) else { print("no response"); exit(1) }
-if let errs = r["errors"] {
-    print("GraphQL errors: \(errs)")
+let t0 = Date()
+guard let (code, payload) = try? await gitlab.request(Q) else {
+    print("GitLab request failed.")
+    exit(1)
+}
+print("HTTP \(code) in \(Int(Date().timeIntervalSince(t0) * 1000))ms")
+guard code == 200, let r = try? JSONSerialization.jsonObject(with: payload) as? [String: Any],
+      r["errors"] == nil else {
+    print("GitLab query failed.")
     exit(1)
 }
 let data = r["data"] as? [String: Any]

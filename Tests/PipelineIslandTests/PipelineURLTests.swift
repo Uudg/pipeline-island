@@ -1,12 +1,13 @@
 import Foundation
-import XCTest
+import Testing
 @testable import PipelineIsland
 
-final class PipelineURLTests: XCTestCase {
+struct PipelineURLTests {
+    @Test
     @MainActor
-    func testPipelinePathUsesBrowserHostWhenAPIHostDiffers() throws {
+    func pipelinePathUsesBrowserHostWhenAPIHostDiffers() throws {
         let suiteName = "PipelineURLTests.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
         defaults.set("https://gitlab-lan.casalicea.com", forKey: "gitlab.host")
         defaults.set("gitlab.casalicea.com", forKey: "gitlab.webHost")
@@ -19,10 +20,7 @@ final class PipelineURLTests: XCTestCase {
             projectPath: "darklabs/homelab"
         )
 
-        let url = try XCTUnwrap(pipeline.webURL(host: preferences.webHost))
-        XCTAssertEqual(
-            url.absoluteString,
-            "https://gitlab.casalicea.com/darklabs/homelab/-/pipelines/714"
-        )
+        let url = try #require(pipeline.webURL(host: preferences.webHost))
+        #expect(url.absoluteString == "https://gitlab.casalicea.com/darklabs/homelab/-/pipelines/714")
     }
 }

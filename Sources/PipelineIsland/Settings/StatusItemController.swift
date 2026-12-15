@@ -3,34 +3,40 @@ import SwiftUI
 
 /// The menu bar status item — the app's permanent handle.
 @MainActor
-public final class StatusItemController {
+public final class StatusItemController: NSObject, NSMenuDelegate {
     private let statusItem: NSStatusItem
     private let model: IslandModel
     private let onOpenSettings: () -> Void
     private let onRefresh: () -> Void
     private let onQuit: () -> Void
 
-    private var pollTask: Task<Void, Never>?
+    private let demo: Bool
+    private var updateTask: Task<Void, Never>?
     private var lastMood: IslandMood?
     private var lastCount: Int = -1
-    private var lastUpdate: String?
+    private var lastAccount: Bool?
 
     public init(
         model: IslandModel,
+        demo: Bool = false,
         onOpenSettings: @escaping () -> Void,
         onRefresh: @escaping () -> Void,
         onQuit: @escaping () -> Void
     ) {
         self.model = model
+        self.demo = demo
         self.onOpenSettings = onOpenSettings
         self.onRefresh = onRefresh
         self.onQuit = onQuit
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        super.init()
         configureButton()
-        rebuildMenu()
-        startObserving()
-        UpdateCheck.checkIfDue()
+        let menu = NSMenu()
+        menu.delegate = self
+        statusItem.menu = menu
+        sync()
+        if !demo { updateTask = UpdateCheck.schedule() }
     }
 
     private func configureButton() {
@@ -77,8 +83,8 @@ public final class StatusItemController {
 
     // MARK: - Menu
 
-    private func rebuildMenu() {
-        let menu = NSMenu()
+    public func menuNeedsUpdate(_ menu: NSMenu) {
+        menu.removeAllItems()
         menu.autoenablesItems = false
 
         // Live summary line, disabled — a label rather than an action.
@@ -90,7 +96,7 @@ public final class StatusItemController {
         let live = model.relevantPipelines
         if !live.isEmpty {
             menu.addItem(.separator())
-            for pipeline in live.prefix(8) {
+            for pipeline in live {
                 let title = "\(pipeline.projectPath) #\(pipeline.iid) · \(pipeline.ref ?? "—")"
                 let item = NSMenuItem(
                     title: title,
@@ -106,7 +112,7 @@ public final class StatusItemController {
 
         menu.addItem(.separator())
 
-        if let version = UpdateCheck.availableVersion {
+        if !demo, let version = UpdateCheck.availableVersion {
             let update = NSMenuItem(
                 title: "Update available: \(version)",
                 action: #selector(openUpdate),
@@ -121,11 +127,11 @@ public final class StatusItemController {
 
         let refresh = NSMenuItem(title: "Refresh Now", action: #selector(refresh), keyEquivalent: "r")
         refresh.target = self
-        menu.addItem(refresh)
+        if !demo && model.hasAccount { menu.addItem(refresh) }
 
         let settings = NSMenuItem(title: "Settings…", action: #selector(openSettings), keyEquivalent: ",")
         settings.target = self
-        menu.addItem(settings)
+        if !demo { menu.addItem(settings) }
 
         let theme = NSMenuItem(title: "Theme", action: nil, keyEquivalent: "")
         let themeMenu = NSMenu()
@@ -149,10 +155,10 @@ public final class StatusItemController {
         quit.target = self
         menu.addItem(quit)
 
-        statusItem.menu = menu
     }
 
     private func summaryTitle() -> String {
+        if !demo && !model.hasAccount { return "Connect to GitLab in Settings…" }
         if let error = model.state.error {
             return error
         }
@@ -169,7 +175,8 @@ public final class StatusItemController {
     // MARK: - Actions
 
     @objc private func openPipeline(_ sender: NSMenuItem) {
-        guard let pipeline = sender.representedObject as? Pipeline,
+        guard !demo, let pipeline = sender.representedObject as? Pipeline,
+              model.relevantPipelines.contains(where: { $0.id == pipeline.id }),
               let url = pipeline.webURL(host: Preferences.shared.webHost) else { return }
         NSWorkspace.shared.open(url)
     }
@@ -185,41 +192,29 @@ public final class StatusItemController {
               let preference = AppearancePreference(rawValue: raw) else { return }
         Preferences.shared.appearance = preference
         NotificationCenter.default.post(name: .pipelineIslandAppearanceDidChange, object: nil)
-        rebuildMenu()
     }
 
     // MARK: - State
 
-    /// Keep the icon and menu in step with the model.
-    private func startObserving() {
-        pollTask = Task { [weak self] in
-            while !Task.isCancelled {
-                self?.sync()
-                try? await Task.sleep(nanoseconds: 1_000_000_000)
-            }
-        }
-    }
-
-    private func sync() {
+    func sync() {
         let mood = model.mood
         let count = model.relevantPipelines.count
-        let update = UpdateCheck.availableVersion
-        guard mood != lastMood || count != lastCount || update != lastUpdate else { return }
-        lastUpdate = update
+        let hasAccount = demo || model.hasAccount
+        guard mood != lastMood || count != lastCount || hasAccount != lastAccount else { return }
+        lastAccount = hasAccount
         lastMood = mood
         lastCount = count
 
         if let button = statusItem.button {
-            button.image = Self.symbol(for: mood, hasToken: TokenCache.shared.token() != nil)
+            button.image = Self.symbol(for: mood, hasToken: hasAccount)
             button.title = count > 1 ? " \(count)" : ""
             button.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
         }
-        rebuildMenu()
     }
 
     public func invalidate() {
-        pollTask?.cancel()
-        pollTask = nil
+        updateTask?.cancel()
+        updateTask = nil
         NSStatusBar.system.removeStatusItem(statusItem)
     }
 }

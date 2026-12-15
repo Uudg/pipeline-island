@@ -15,6 +15,7 @@ public final class Preferences {
         static let appearance = "island.appearance"
         static let scope = "pipelines.scope"
         static let selectedGroups = "pipelines.groups"
+        static let selectedProjects = "pipelines.projects"
         static let username = "account.username"
         static let authorScope = "pipelines.author"
         static let haptics = "island.haptics"
@@ -24,9 +25,8 @@ public final class Preferences {
 
     public init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
-        let host = defaults.string(forKey: Key.host) ?? "https://gitlab.com"
-        self.host = host
-        self.webHost = defaults.string(forKey: Key.webHost) ?? host
+        self.host = defaults.string(forKey: Key.host) ?? "https://gitlab.com"
+        self.webHostOverride = defaults.string(forKey: Key.webHost) ?? ""
         self.screenPreference = NotchGeometry.ScreenPreference(
             rawValue: defaults.string(forKey: Key.screenPreference) ?? ""
         ) ?? .primary
@@ -41,6 +41,7 @@ public final class Preferences {
         }
         self.scope = PipelineScope(rawValue: defaults.string(forKey: Key.scope) ?? "") ?? .all
         self.selectedGroups = Set(defaults.stringArray(forKey: Key.selectedGroups) ?? [])
+        self.selectedProjects = Set(defaults.stringArray(forKey: Key.selectedProjects) ?? [])
         self.username = defaults.string(forKey: Key.username)
         self.authorScope = PipelineAuthorScope(rawValue: defaults.string(forKey: Key.authorScope) ?? "") ?? .everyone
         self.haptics = defaults.object(forKey: Key.haptics) as? Bool ?? true
@@ -53,7 +54,15 @@ public final class Preferences {
 
     /// Browser-facing GitLab origin. May differ from the API host on split-DNS setups.
     public var webHost: String {
-        didSet { defaults.set(webHost, forKey: Key.webHost) }
+        let override = webHostOverride.trimmingCharacters(in: .whitespacesAndNewlines)
+        return override.isEmpty ? host : override
+    }
+
+    public var webHostOverride: String {
+        didSet {
+            let override = webHostOverride.trimmingCharacters(in: .whitespacesAndNewlines)
+            defaults.set(override.isEmpty ? nil : override, forKey: Key.webHost)
+        }
     }
 
     /// Which display the island renders on.
@@ -79,6 +88,11 @@ public final class Preferences {
         didSet { defaults.set(Array(selectedGroups).sorted(), forKey: Key.selectedGroups) }
     }
 
+    /// Project paths selected individually.
+    public var selectedProjects: Set<String> {
+        didSet { defaults.set(Array(selectedProjects).sorted(), forKey: Key.selectedProjects) }
+    }
+
     /// The signed-in user's namespace, learned from the API.
     public var username: String? {
         didSet { defaults.set(username, forKey: Key.username) }
@@ -95,5 +109,14 @@ public final class Preferences {
     /// Whose runs to show. Separate axis from `scope`.
     public var authorScope: PipelineAuthorScope {
         didSet { defaults.set(authorScope.rawValue, forKey: Key.authorScope) }
+    }
+
+    public func resetAccount() {
+        username = nil
+        selectedGroups = []
+        selectedProjects = []
+        scope = .all
+        authorScope = .everyone
+        webHostOverride = ""
     }
 }

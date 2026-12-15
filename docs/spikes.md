@@ -1,13 +1,17 @@
 # The spikes
 
-`spike/` holds small standalone Swift programs, each runnable with
-`swift spike/Whatever.swift`. They check assumptions against the real GitLab API
+`spike/` holds small Swift programs that check assumptions against the real GitLab API
 and real screen geometry.
 
 They exist because a number of designs that looked obviously correct turned out
 to be wrong, and each spike now pins down one of them.
 
-Run them all with `make spikes`. `make spikes-offline` runs the subset that
+Export `PIPELINE_ISLAND_SPIKE_HOST` with the GitLab HTTPS origin and
+`PIPELINE_ISLAND_SPIKE_TOKEN` with a token for that origin before running
+`make spikes` or an individual live check with `bash spike/run-live AuthSpike`.
+The live checks use these environment variables exclusively.
+
+`make spikes-offline` runs the subset that
 needs no token or network — that's what CI uses.
 
 | spike | what it caught |

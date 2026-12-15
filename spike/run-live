@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+name="${1:-}"
+case "$name" in
+  AuthSpike|QuerySpike|PollSpike|ScopeVerify|StaleFilterVerify) ;;
+  *) echo "Usage: bash spike/run-live {AuthSpike|QuerySpike|PollSpike|ScopeVerify|StaleFilterVerify}" >&2; exit 1 ;;
+esac
+
+cat "$root/Sources/PipelineIsland/Auth/GitLabHost.swift" "$root/spike/LiveGitLab.swift" "$root/spike/$name.swift" | swift -swift-version 6 -

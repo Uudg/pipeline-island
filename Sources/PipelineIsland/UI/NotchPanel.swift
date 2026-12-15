@@ -143,6 +143,7 @@ public final class NotchPanelController {
     public func invalidate() {
         for observer in observers {
             NotificationCenter.default.removeObserver(observer)
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
         }
         observers.removeAll()
         appearanceObservation?.invalidate()
@@ -158,6 +159,7 @@ public final class NotchPanelController {
                 hasNotch: currentPlacement?.hasNotch ?? false,
                 notchHeight: currentPlacement?.notchHeight ?? 0,
                 notchWidth: currentPlacement?.notchWidth ?? 0,
+                canvasHeight: currentPlacement?.frame.height ?? 422,
                 onOpen: onOpen,
                 onQuit: onQuit,
                 onHoverChange: { [weak self] hovering in
@@ -207,8 +209,10 @@ public final class NotchPanelController {
                 context.timingFunction = CAMediaTimingFunction(name: .easeOut)
                 panel.animator().alphaValue = 0
             } completionHandler: { [weak self] in
-                guard let self, !self.isShown else { return }
-                self.panel.orderOut(nil)
+                Task { @MainActor in
+                    guard let self, !self.isShown else { return }
+                    self.panel.orderOut(nil)
+                }
             }
         }
     }
@@ -274,12 +278,13 @@ public final class NotchPanelController {
         let notchChanged = placement.hasNotch != currentPlacement?.hasNotch
             || placement.notchHeight != currentPlacement?.notchHeight
             || placement.notchWidth != currentPlacement?.notchWidth
+        let heightChanged = currentPlacement?.frame.height != placement.frame.height
         currentPlacement = placement
 
         if panel.frame != placement.frame {
             panel.setFrame(placement.frame, display: true)
         }
-        if notchChanged { updateRootView() }
+        if notchChanged || heightChanged { updateRootView() }
     }
 
     /// Lid open/close and monitor sleep move the panel between displays mid-session.
@@ -292,6 +297,15 @@ public final class NotchPanelController {
             queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated { self?.reposition() }
+        })
+
+        observers.append(NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                if self?.screenPreference == .main { self?.reposition() }
+            }
         })
 
         // A space switch can leave a stationary panel stranded on some setups.
